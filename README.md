@@ -8,11 +8,12 @@ sweep and marker angles are visual effects.
 
 ## Screenshots
 
-<img src="docs/images/radar.png" width="300" alt="Wiredo radar displaying live Wi-Fi and Bluetooth contacts">
+<img src="docs/images/radar.png" width="300" alt="Wiredo radar after a completed LAN scan, showing 29 hosts and four camera markers">
 <img src="docs/images/diagnostics.png" width="300" alt="Wiredo diagnostics displaying counters and a Wi-Fi channel activity chart">
 
-Both images were captured from the running ESP32. The rotating device name
-is hidden in the radar image.
+Both images were captured from the running ESP32. The radar shows the results
+of a completed LAN scan with 29 hosts and four camera markers. The rotating
+device name is hidden.
 
 ## Hardware to buy
 
