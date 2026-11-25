@@ -1,0 +1,17 @@
+.pio/
+.pio-core/
+.venv/
+.tools/
+backups/
+__pycache__/
+/firmware/
+/validation/
+/VALIDATION.md
+/tablet-kiosk/
+wifi-logins.csv
+wifi-networks.csv
+lan-hosts.csv
+camera-checks.csv
+camera-check-log.csv
+cameras-found.csv
+/cameras/
