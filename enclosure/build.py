@@ -36,6 +36,15 @@ BATTERY_LENGTH = 72.0
 BATTERY_DIAMETER = 19.5
 BATTERY_Y = 19.3
 BATTERY_Z = 24.0
+POD_WIDTH = 83.6
+POD_BOTTOM = 4.25
+POD_TOP = 33.25
+OPENING_WIDTH = 79.0
+OPENING_BOTTOM = 6.65
+OPENING_TOP = 31.05
+INNER_BACK = BACK_DEPTH - WALL
+LATCH_X = -12.0
+HOOK_X = (-24.0, 24.0)
 
 FOOT_SLOPE = math.tan(math.radians(LEAN))
 SMALL = 0.03
@@ -178,7 +187,7 @@ def battery_profile():
 
 
 def back_surface(x, y, profile):
-    # Fade to the slim panel just beyond the end stops, leaving flat screw pads.
+    # Roll the two ends of the holder inward beyond the battery stops.
     transition = np.clip((np.abs(x) - (BATTERY_LENGTH / 2 + 3.4)) / 10, 0, 1)
     fade = 1.0 - transition**2 * (3 - 2 * transition)
     depth = np.interp(y, profile[:, 0], profile[:, 1])
@@ -227,27 +236,89 @@ def solid_below(x, y, height):
     return solid.simplify(0.018)
 
 
-def rear():
-    x, y, outside, inside = back_surfaces()
-    exterior = foot_limit(slab(outline(), SEAM, 50) ^ solid_below(x, y, outside))
+def battery_opening():
+    return rounded(OPENING_WIDTH, OPENING_TOP - OPENING_BOTTOM, 2.4, 0,
+                   (OPENING_BOTTOM + OPENING_TOP) / 2)
+
+
+def rear_plate():
+    exterior = foot_limit(slab(outline(), SEAM, BACK_DEPTH))
     # Bevel the edges of the slim panel on three sides, away from the foot.
     for sign in (-1, 1):
         exterior = exterior.trim_by_plane((-sign, 0, -0.5),
                                             -(WIDTH / 2 + 0.5 * BACK_DEPTH - 0.65) /
                                             math.hypot(1, 0.5))
     exterior = exterior.trim_by_plane((0, -1, -1), -(HEIGHT + BACK_DEPTH - 0.65) / math.sqrt(2))
-    cavity = foot_limit(slab(outline(WALL), SEAM - SMALL, 50) ^ solid_below(x, y, inside), WALL)
-    # The inner cavity must not break through the carved back or its bevels.
-    above_seam = cavity.trim_by_plane((0, 0, 1), SEAM)
-    assert (above_seam - exterior).volume() < 0.001
+    cavity = foot_limit(slab(outline(WALL), SEAM - SMALL, INNER_BACK), WALL)
     mounts = [disk(x, y, SEAM, 40, 6.8) for x, y in CASE_HOLES]
-    rear_shell = exterior - cavity + (exterior ^ (union(mounts) + battery_seat() + usb_collar()))
+    shell = exterior - cavity + (exterior ^ (union(mounts) + usb_collar()))
 
     rear_bores = []
     for x, y in CASE_HOLES:
         rear_bores.extend((disk(x, y, SEAM - SMALL, 32, 3.35),
                            disk(x, y, SCREW_SEAT, 28, 6.15)))
-    return rear_shell - union(rear_bores) - usb_access() - button_access() - led_window()
+    access = slab(battery_opening(), SEAM - SMALL, BACK_DEPTH + SMALL)
+    hook_seats = union([box(x - 3.55, x + 3.55, OPENING_BOTTOM - 1.15,
+                            OPENING_BOTTOM + SMALL, SEAM - SMALL, INNER_BACK + SMALL)
+                        for x in HOOK_X])
+    latch_entry = crosswise_profile(
+        [(OPENING_TOP - 0.1, BACK_DEPTH - 0.9), (OPENING_TOP + 0.34, BACK_DEPTH),
+         (OPENING_TOP + 0.34, BACK_DEPTH + SMALL), (OPENING_TOP - 0.1, BACK_DEPTH + SMALL)],
+        LATCH_X, 8.5)
+    return (shell - union(rear_bores) - usb_access() - button_access() - led_window()
+            - access - hook_seats - latch_entry)
+
+
+def crosswise_profile(points, x, width):
+    """Extrude a polygon in the y-z plane, centered on x."""
+    section = cad.CrossSection([points], cad.FillRule.EvenOdd)
+    return section.extrude(width).transform(
+        ((0, 0, 1, x - width / 2), (1, 0, 0, 0), (0, 1, 0, 0))
+    )
+
+
+def bottom_hooks():
+    # Hook the bottom edge before pushing the top inward. The sloped noses
+    # guide the hooks through the opening with the holder tilted.
+    edge = OPENING_BOTTOM
+    section = [(edge + 0.26, 19.5), (edge - 0.40, 20.8),
+               (edge + 0.28, 16.65), (edge + 0.28, 13.95),
+               (edge - 0.90, 13.95), (edge - 0.35, 12.95),
+               (edge + 1.65, 12.95), (edge + 1.88, 16.4),
+               (edge + 1.7, 19.4)]
+    return union([crosswise_profile(section, x, 6.5) for x in HOOK_X])
+
+
+def latch():
+    # A cantilever on the inside of the shoulder, released by pushing its
+    # paddle toward the battery. The spring and paddle print with the holder.
+    edge = OPENING_TOP
+    spring = crosswise_profile(
+        [(edge - 1.42, 13.20), (edge - 0.25, 12.95), (edge + 0.77, 13.88),
+         (edge + 0.77, 14.0), (edge - 0.25, 14.0), (edge - 0.25, 26.0),
+         (edge + 0.43, 28.1), (edge - 0.18, 30.0), (edge - 1.78, 29.45),
+         (edge - 1.42, 26.4)], LATCH_X, 7.0)
+    paddle = crosswise_profile(
+        [(edge - 0.85, 18.5), (edge + 1.90, 19.8), (edge + 2.32, 21.1),
+         (edge + 2.20, 23.65), (edge + 1.58, 24.3), (edge - 0.85, 24.6)],
+        LATCH_X, 7.6)
+    return spring + paddle
+
+
+def battery_holder():
+    center_y = (POD_TOP + POD_BOTTOM) / 2
+    height = POD_TOP - POD_BOTTOM
+    outside_shape = rounded(POD_WIDTH, height, 3.5, 0, center_y)
+    inside_shape = rounded(POD_WIDTH - 2 * WALL, height - 2 * WALL, 1.1, 0, center_y)
+    x, y, outside, inside = back_surfaces()
+    exterior = foot_limit(slab(outside_shape, BACK_DEPTH, 50) ^ solid_below(x, y, outside))
+    cavity = foot_limit(slab(inside_shape, BACK_DEPTH - SMALL, 50) ^ solid_below(x, y, inside), WALL)
+    shell = exterior - cavity + (exterior ^ battery_seat())
+    # Clear both sides of the cantilever and expose its release paddle at
+    # the top. The window ends ahead of the spring's integral root.
+    relief = box(LATCH_X - 4.4, LATCH_X + 4.4, 27.5, 36, BACK_DEPTH - SMALL, 27.2)
+    shell -= relief
+    return shell + bottom_hooks() + latch()
 
 
 def mesh_for(solid):
@@ -267,25 +338,26 @@ def print_orientation(solid, angle=0):
 
 
 def main():
-    bezel, cover = front(), rear()
+    bezel, cover, holder = front(), rear_plate(), battery_holder()
     assert (bezel ^ cover).volume() < 0.001
+    assert ((bezel + cover) ^ holder).volume() < 0.001
     # Clearance checks for the PCB outline and the full cylindrical wrapper.
     pcb = box(-46.85, 46.85, BOARD_Y - 27.52, BOARD_Y + 27.52,
               PCB_FRONT + SMALL, PCB_BACK)
     assert ((bezel + cover) ^ pcb).volume() < 0.001
-    assert ((bezel + cover) ^ cell_cylinder(BATTERY_LENGTH, BATTERY_DIAMETER)).volume() < 0.001
     cell = cell_cylinder(BATTERY_LENGTH, BATTERY_DIAMETER)
+    assert ((bezel + cover + holder) ^ cell).volume() < 0.001
     for offset in range(1, 29):
-        assert (cover ^ cell.translate((0, 0, -offset))).volume() < 0.001
+        assert (holder ^ cell.translate((0, 0, -offset))).volume() < 0.001
     angle = math.radians(LED_ANGLE)
-    assert not cover.ray_cast(LED, (LED[0], LED[1] + 37 * math.sin(angle),
-                                  LED[2] + 37 * math.cos(angle)))
+    assert not (cover + holder).ray_cast(
+        LED, (LED[0], LED[1] + 37 * math.sin(angle), LED[2] + 37 * math.cos(angle)))
     for x, y in CASE_HOLES:
         assert not bezel.ray_cast((x, y, SEAM + SMALL), (x, y, 2.1))
         assert len(bezel.ray_cast((x, y, -1), (x, y, 1))) == 1
         assert not cover.ray_cast((x, y, SEAM - 1), (x, y, 25))
 
-    case = bezel + cover
+    case = bezel + cover + holder
     # Nominal receptacle and fully seated cable, using the available grip width.
     connector = usb_profile(9.15, 3.35, 0.9, USB_X - 0.4, USB_X + 0.4)
     grip = usb_profile(12.35, 6.50, 0.15, USB_SEAT_X + SMALL, WIDTH / 2 + 2)
@@ -294,7 +366,8 @@ def main():
         assert not case.ray_cast((BUTTON_X, y, 8.45), (BUTTON_X, y, 50))
         assert (case ^ disk(BUTTON_X, y, 8.45, 41.5, 1.6)).volume() < 0.001
     for name, solid in (("front-bezel", print_orientation(bezel)),
-                        ("rear-battery-stand", print_orientation(cover, 90 + LEAN))):
+                        ("rear-backplate", print_orientation(cover, 180)),
+                        ("snap-on-battery-holder", print_orientation(holder, 90 + LEAN))):
         mesh = mesh_for(solid)
         mesh.export(OUT / f"{name}.stl")
         print(f"{name}: {len(mesh.faces)} faces, {mesh.volume / 1000:.1f} cm³,"
