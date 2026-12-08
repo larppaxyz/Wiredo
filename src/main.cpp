@@ -29,12 +29,14 @@ int pendingRed=0,pendingBlue=0,pendingGreen=0,lastLedKind=2;
 uint32_t seenNewNet=0;
 bool ledOn=false,lastLedBlue=false,touchHeld=false,bootHandled=false;
 bool sharedTouch=false;
+bool displayFlipped=false;
 int backlightPin=27;
 struct Calibration {float ax,bx,cx,ay,by,cy; uint32_t magic;} cal{};
 bool calibrating=false;
 int calStep=0;
 TS_Point calPoints[3];
 const int targetX[3]={24,296,24},targetY[3]={24,24,216};
+constexpr int SCREEN_WIDTH=320,SCREEN_HEIGHT=240;
 constexpr int RADAR_X=99,RY=118,RR=83;
 constexpr char APP_NAME[]="Wiredo";
 constexpr uint32_t RADAR_SWEEP_MS=7200,RADAR_FRAME_MS=40,RADAR_FULL_REFRESH_MS=200;
@@ -649,6 +651,17 @@ void renderFrame(uint32_t now) {
   tileTop=0;radarPartialFrame=false;
 }
 void paintCalibration() {renderFrame(millis());}
+int orientCoordinate(int coordinate,int extent) {
+  return displayFlipped?extent-1-coordinate:coordinate;
+}
+void flipDisplay(uint32_t now) {
+  displayFlipped=!displayFlipped;
+  prefs.putBool("flip180",displayFlipped);
+  display.setRotation(displayFlipped?3:1);
+  radarWasVisible=false;
+  renderFrame(now);
+  lastPaint=now;
+}
 void beginCalibration() {
   stopDemo(millis());demo.activity(millis());
   if(detail) closeTracking();
@@ -665,8 +678,11 @@ bool finishCalibration() {
   if(fabs(det)<100000 || norm<100000 || fabs(det)/norm<0.80f) {
     Serial.println("CAL rejected: tap each cross carefully");return false;
   }
-  cal.ax=272*vy/det;cal.bx=-272*vx/det;cal.cx=24-cal.ax*x0-cal.bx*y0;
-  cal.ay=-192*uy/det;cal.by=192*ux/det;cal.cy=24-cal.ay*x0-cal.by*y0;cal.magic=0x45535033;
+  // Store calibration in the original landscape orientation for either mount.
+  int baseX=orientCoordinate(targetX[0],SCREEN_WIDTH),baseY=orientCoordinate(targetY[0],SCREEN_HEIGHT);
+  int spanX=orientCoordinate(targetX[1],SCREEN_WIDTH)-baseX,spanY=orientCoordinate(targetY[2],SCREEN_HEIGHT)-baseY;
+  cal.ax=spanX*vy/det;cal.bx=-spanX*vx/det;cal.cx=baseX-cal.ax*x0-cal.bx*y0;
+  cal.ay=-spanY*uy/det;cal.by=spanY*ux/det;cal.cy=baseY-cal.ay*x0-cal.by*y0;cal.magic=0x45535033;
   prefs.putBytes("cal",&cal,sizeof(cal));
   canvas.fillSprite(BG);display.fillScreen(BG);
   Serial.println("CALIBRATION saved and framebuffer cleared");return true;
@@ -1029,11 +1045,12 @@ void setup() {
   if(!canvas.createSprite(320,TILE_HEIGHT)) {Serial.println("FATAL framebuffer");for(;;) delay(1000);}
   display.writecommand(0x01);delay(150);display.writecommand(0x11);delay(120);
   display.writecommand(0x3A);display.writedata(0x55);display.writecommand(0x13);display.writecommand(0x29);delay(20);
-  display.setRotation(1);display.invertDisplay(sharedTouch);display.fillScreen(BG);digitalWrite(backlightPin,HIGH);
+  prefs.begin("esper",false);if(prefs.isKey("cal")) prefs.getBytes("cal",&cal,sizeof(cal));
+  displayFlipped=prefs.getBool("flip180",false);
+  display.setRotation(displayFlipped?3:1);display.invertDisplay(sharedTouch);display.fillScreen(BG);digitalWrite(backlightPin,HIGH);
   if(sharedTouch) touch.begin(display.getSPIinstance());
   else {touchBus.begin(25,39,32,33);touch.begin(touchBus);}
   touch.setRotation(1);
-  prefs.begin("esper",false);if(prefs.isKey("cal")) prefs.getBytes("cal",&cal,sizeof(cal));
   if(!radioBegin()) {
     canvas.fillSprite(BG);text("Radio initialization failed",12,100,2,RED);presentTile();
     Serial.println("FATAL radio initialization");for(;;) delay(1000);
@@ -1094,8 +1111,12 @@ void loop() {
   }
   if(!digitalRead(0)) {
     if(!bootPressed) bootPressed=now;
-    if(now-bootPressed>2000 && !bootHandled) {bootHandled=true;beginCalibration();}
-  } else {bootPressed=0;bootHandled=false;}
+    if(now-bootPressed>=2000 && !bootHandled) {bootHandled=true;beginCalibration();}
+  } else if(bootPressed) {
+    uint32_t heldFor=now-bootPressed;
+    if(!bootHandled && !calibrating && heldFor>=40 && heldFor<2000) flipDisplay(now);
+    bootPressed=0;bootHandled=false;
+  }
   bool pressed=digitalRead(36)==LOW && touch.touched();
   TS_Point point{};
   int touchX=-1,touchY=-1;
@@ -1103,8 +1124,8 @@ void loop() {
     point=touch.getPoint();
     if(point.z>300) {
       demo.activity(now);
-      touchX=lround(cal.ax*point.x+cal.bx*point.y+cal.cx);
-      touchY=lround(cal.ay*point.x+cal.by*point.y+cal.cy);
+      touchX=orientCoordinate(lround(cal.ax*point.x+cal.bx*point.y+cal.cx),SCREEN_WIDTH);
+      touchY=orientCoordinate(lround(cal.ay*point.x+cal.by*point.y+cal.cy),SCREEN_HEIGHT);
     }
   }
   bool logoZone=!calibrating && !lanActive() && !snapshotViewActive() && !radarDetailsActive() && touchY>=0 && touchY<33 && touchX>=7 && touchX<=135;

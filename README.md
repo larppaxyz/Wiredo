@@ -59,6 +59,8 @@ the E32R32P's 55.04 × 93.70 mm board outline.
 - **LOCK CH / UNLOCK CH** in DIAG: hold the current Wi-Fi channel or resume hopping.
 - **CLEAR**: forget the contact cache and discovery counts. Existing transmitters
   are treated as new when observed again.
+- **Tap BOOT** while Wiredo is running to rotate the screen and touch controls
+  by 180°. The setting is saved across restarts.
 - **Hold BOOT for two seconds**: recalibrate touch. Hold the stylus briefly on
   each cross and lift between targets. Calibration is saved across normal app updates.
 
