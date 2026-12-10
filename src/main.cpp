@@ -11,6 +11,7 @@
 #include "sd_storage.h"
 #include "snapshot_view.h"
 #include "camera_detail.h"
+#include "port_scan_ui.h"
 #include "ui_theme.h"
 
 TFT_eSPI display;
@@ -47,6 +48,7 @@ int rotatingRadio=0;
 constexpr int TILE_HEIGHT=48;
 int tileTop=0;
 bool capturingFrame=false,diagnostics=false;
+bool toolsMenu=false,diagnosticFromTools=false;
 bool radarPartialFrame=false,radarWasVisible=false;
 uint32_t lastRadarFullRefresh=0;
 bool apDetail=false;
@@ -82,7 +84,7 @@ int latencyCount=0;
 uint32_t hostSampleAt=0,hostLastSample=0;
 void paintHostTarget(uint32_t now);
 void setMode(int m);
-void enterLan();
+void enterLan(const uint8_t *bssid=nullptr);
 bool sameContact(const Contact &a,const Contact &b) {
   return a.radio==b.radio && (a.radio==2?a.ip==b.ip && !memcmp(a.lanBssid,b.lanBssid,6):!memcmp(a.mac,b.mac,6));
 }
@@ -446,7 +448,7 @@ void paintRadar(uint32_t now) {
     text(String("SYS ")+String(ESP.getFreeHeap()/1024)+"K "+String(frameRate)+"FPS",201,204,1,MUTED);
     if(!radarPartialFrame) {
       button(10,217,88,21,"LIST");
-      button(104,217,102,21,"DIAG",false,GREEN);
+      button(104,217,102,21,"TOOLS",false,GREEN);
       button(212,217,98,21,"CLEAR");
     }
   }
@@ -532,6 +534,15 @@ void metricCard(int x,int y,const char *label,const String &value,uint16_t tint)
   canvas.drawFastHLine(x+84,y+35,12,GRID);
   text(label,x+6,y+4,1,MUTED);text(value,x+6,y+15,2,tint);
 }
+void paintTools() {
+  clearScene();
+  text("TOOLS",10,3,4,ICE);
+  button(245,4,65,30,"BACK");
+  button(10,48,300,42,"DIAG",false,GREEN);
+  button(10,102,300,42,"PORT SCAN",false,AMBER);
+  button(10,156,300,42,"LAN INVENTORY",false,CYAN);
+  presentTile();
+}
 void paintDiagnostics(uint32_t now) {
   clearScene();header(now);
   metricCard(10,39,"HEAP FREE",String(ESP.getFreeHeap()/1024.0f,1)+"K",CYAN);
@@ -555,7 +566,7 @@ void paintDiagnostics(uint32_t now) {
     int i=eventsCount-2+row;
     if(i>=0) text(fit(eventsLog[i],296,1),12,190+row*10,1,row==1?CYAN:MUTED);
   }
-  button(10,217,65,21,"RADAR");
+  button(10,217,65,21,diagnosticFromTools?"TOOLS":"RADAR");
   button(80,217,76,21,channelLock?"UNLOCK":"CH LOCK",channelLock,GREEN);
   button(161,217,64,21,"CLEAR");
   button(230,217,80,21,"SNAPS",false,AMBER);
@@ -582,7 +593,8 @@ void paintHostTarget(uint32_t now) {
   text(hasPing?String(selected.latency)+" ms":String("-- ms"),12,84,4,fresh?AMBER:MUTED);
   text(!linked?"LAST SCAN":held?"PAUSED":fresh?"LIVE REPLY":hasPing?"LAST PING":"ARP ONLY",211,90,2,fresh?GREEN:AMBER);
   text(String("DISCOVERY / ")+hostMethods(selected.method),12,116,1,MUTED);
-  if(selected.name[0] && vendor) text(fit((String("VENDOR  ")+vendor).c_str(),296,1),12,126,1,MUTED);
+  if(selected.name[0] && vendor) text(fit((String("VENDOR  ")+vendor).c_str(),208,1),12,126,1,MUTED);
+  button(228,113,82,21,"PORTS",false,linked?AMBER:MUTED);
   text("PING TRACE / 60s",12,135,1,MUTED);
   uint16_t maximum=20;for(int i=0;i<latencyCount;++i) if(latencyHistory[i]!=65535) maximum=std::max(maximum,latencyHistory[i]);
   for(int y:{150,170,190}) canvas.drawFastHLine(12,y,296,GRID);
@@ -619,7 +631,8 @@ void paintAccessPoint(uint32_t now) {
 }
 bool radarDetailsActive() {return cameraDetailActive() || apDetail;}
 bool radarVisible() {
-  return !calibrating && !detail && !lanActive() && !diagnostics && !listView && !snapshotViewActive() && !radarDetailsActive();
+  return !calibrating && !detail && !lanActive() && !diagnostics && !toolsMenu && !portScanVisible() &&
+    !listView && !snapshotViewActive() && !radarDetailsActive();
 }
 void closeRadarDetails() {
   if(cameraDetailActive()) {cameraDetailClose();radioPause(paused);}
@@ -639,12 +652,14 @@ void renderFrame(uint32_t now) {
   for(tileTop=0;tileTop<240;tileTop+=TILE_HEIGHT) {
     canvas.resetViewport();canvas.setOrigin(0,-tileTop);
     if(calibrating) drawCalibration();
+    else if(portScanVisible()) portScanPaint(state,tileTop);
     else if(snapshotViewActive()) snapshotViewPaint(tileTop,TILE_HEIGHT);
     else if(cameraDetailActive()) cameraDetailPaint(tileTop,TILE_HEIGHT);
     else if(apDetail) paintAccessPoint(now);
     else if(detail) paintDetail(now);
     else if(lanActive()) lanPaint(state,now,tileTop,TILE_HEIGHT);
     else if(diagnostics) paintDiagnostics(now);
+    else if(toolsMenu) paintTools();
     else if(listView) paintList(now);
     else paintRadar(now);
   }
@@ -663,6 +678,7 @@ void flipDisplay(uint32_t now) {
   lastPaint=now;
 }
 void beginCalibration() {
+  portScanClose();
   stopDemo(millis());demo.activity(millis());
   if(detail) closeTracking();
   closeRadarDetails();
@@ -690,11 +706,11 @@ bool finishCalibration() {
 void setMode(int m) {
   listenMode=m;radioSetMode(m);page=0;rotatingName[0]=0;nameStarted=0;radarHitCount=0;radarWasVisible=false;
 }
-void enterLan() {
+void enterLan(const uint8_t *bssid) {
   if(lanActive()) return;
   if(detail) closeTracking();
-  diagnostics=false;listView=false;
-  lanEnter();setMode(LISTEN_NET);
+  diagnostics=false;listView=false;toolsMenu=false;
+  lanEnter(bssid);setMode(LISTEN_NET);
 }
 void exitLan() {
   if(!lanActive()) return;
@@ -818,6 +834,14 @@ void tapRadarMarker(int x,int y,uint32_t now) {
   }
 }
 void handleTap(int x,int y) {
+  if(portScanVisible()) {
+    uint8_t wlanBssid[6]={};
+    if(portScanTap(state,x,y,wlanBssid)) {
+      if(lanActive()) exitLan();
+      enterLan(wlanBssid);
+    }
+    return;
+  }
   if(radarDetailsActive()) {
     if(x>=245 && x<310 && y>=4 && y<34) closeRadarDetails();
     else if(x>=10 && x<310 && y>=212 && y<237) {
@@ -833,6 +857,7 @@ void handleTap(int x,int y) {
   }
   if(detail) {
     if(y<34 && x>=245) closeTracking();
+    else if(selected.radio==2 && x>=228 && x<310 && y>=113 && y<134) portScanOpen(&selected);
     else if(y>=215) {
       if(x<101) {if(selected.radio!=2) tracker.zero();else if(lanContactLinked(selected)) networkTrack(selected.ip,selected.networkEpoch);}
       else if(x<210) startHunt();
@@ -847,6 +872,15 @@ void handleTap(int x,int y) {
     if(!lanActive()) setMode(LISTEN_ALL);
     return;
   }
+  if(toolsMenu) {
+    if(x>=245 && x<310 && y>=4 && y<34) toolsMenu=false;
+    else if(x>=10 && x<310) {
+      if(y>=48 && y<90) {toolsMenu=false;diagnostics=true;diagnosticFromTools=true;}
+      else if(y>=102 && y<144) portScanOpen();
+      else if(y>=156 && y<198) portScanOpenInventory(state);
+    }
+    return;
+  }
   if(y<33) {
     if(x>=182 && x<259) cycleMode();
     else if(x>=259) {paused=!paused;radioPause(paused);}
@@ -854,7 +888,7 @@ void handleTap(int x,int y) {
   }
   if(y>=215) {
     if(diagnostics) {
-      if(x<78) diagnostics=false;
+      if(x<78) {diagnostics=false;toolsMenu=diagnosticFromTools;}
       else if(x<159) {channelLock=!channelLock;radioLockChannel(channelLock);}
       else if(x<228) clearContacts();
       else {radioPause(true);snapshotViewOpen();}
@@ -866,7 +900,7 @@ void handleTap(int x,int y) {
       else clearContacts();
     } else {
       if(x<101) listView=true;
-      else if(x<210) diagnostics=true;
+      else if(x<210) toolsMenu=true;
       else clearContacts();
     }
     return;
@@ -894,13 +928,13 @@ void saveDemoContext() {
 }
 void demoRadar() {
   if(detail) closeTracking();
-  diagnostics=false;listView=false;page=0;setMode(LISTEN_ALL);
+  diagnostics=false;toolsMenu=false;listView=false;page=0;setMode(LISTEN_ALL);
   paused=false;channelLock=false;radioPause(false);radioLockChannel(false);
 }
 void stopDemo(uint32_t now) {
   if(demo.mode==DemoMode::MANUAL && !demoContextSaved) return;
   if(detail) closeTracking();
-  demo.stop(now);diagnostics=false;listView=false;
+  demo.stop(now);diagnostics=false;toolsMenu=false;listView=false;
   if(demoContextSaved) {
     setMode(demoContext.mode);paused=demoContext.paused;channelLock=demoContext.locked;
     radioPause(paused);radioLockChannel(channelLock);radioSetChannel(demoContext.channel);
@@ -941,14 +975,15 @@ bool randomDemoTarget(uint32_t now,bool fromList) {
 void actionPoint(DemoAction action,int &x,int &y) {
   x=154;y=227;
   switch(action) {
-    case DemoAction::DIAG:x=154;break;
+    case DemoAction::TOOLS:x=diagnostics?42:154;break;
+    case DemoAction::DIAG:x=154;y=69;break;
     case DemoAction::LIST:x=54;break;
     case DemoAction::TARGET:x=112;y=52+demoListRow*34;break;
     case DemoAction::ZERO:x=54;break;
     case DemoAction::HUNT:x=154;break;
     case DemoAction::BACK:x=281;y=17;break;
     case DemoAction::CYCLE:x=207;y=15;break;
-    case DemoAction::RADAR:x=diagnostics?54:listView?185:99;y=diagnostics||listView?227:118;break;
+    case DemoAction::RADAR:x=toolsMenu?276:listView?185:99;y=toolsMenu?18:listView?227:118;break;
     default:x=99;y=118;break;
   }
 }
@@ -966,10 +1001,14 @@ void updateDemo(uint32_t now,bool blocked) {
       break;
     case DemoAction::RADAR:
       if(demo.mode==DemoMode::AUTO) demoRadar();
-      else {if(detail) closeTracking();diagnostics=false;listView=false;}
+      else {if(detail) closeTracking();diagnostics=false;toolsMenu=false;listView=false;}
       Serial.println("DEMO radar");break;
+    case DemoAction::TOOLS:
+      if(detail) closeTracking();
+      diagnostics=false;toolsMenu=true;listView=false;
+      break;
     case DemoAction::DIAG:
-      if(detail) closeTracking();diagnostics=true;listView=false;
+      if(detail) closeTracking();diagnostics=true;diagnosticFromTools=true;toolsMenu=false;listView=false;
       Serial.println("DEMO operator diagnostics");break;
     case DemoAction::LIST: {
       if(detail) closeTracking();diagnostics=false;listView=true;page=0;
@@ -989,7 +1028,7 @@ void updateDemo(uint32_t now,bool blocked) {
   }
 }
 void paintDemoOverlay(uint32_t now) {
-  if(calibrating || lanActive() || snapshotViewActive() || radarDetailsActive()) return;
+  if(calibrating || lanActive() || portScanVisible() || snapshotViewActive() || radarDetailsActive()) return;
   if(tileTop==0 && !radarPartialFrame) {
     int x=143;
     gradientRect(x-2,3,40,26,BG,BG);
@@ -1065,12 +1104,20 @@ void loop() {
   uint32_t now=millis();
   radioSnapshot(state);
   lanUpdate(state.network);
+  portScanUpdate(state,now);
   snapshotViewUpdate();
   cameraDetailUpdate(state.network);
   if(lanActive() && detail && !lanShowingHosts()) closeTracking();
   updateLeds(now);updateTracking(now);updateDiagnostics(now);
   while(Serial.available()) {
     char c=Serial.read();
+    if(portScanVisible()) {
+      if(c=='x') portScanClose();
+      if(c=='c') beginCalibration();
+      if(c=='d') lastLog=0;
+      if(c=='v') dumpFrame();
+      continue;
+    }
     if(radarDetailsActive()) {
       if(c=='x') closeRadarDetails();
       if(c=='d') lastLog=0;
@@ -1092,8 +1139,8 @@ void loop() {
     if(c=='f') enterLan();
     if(c=='a' || c=='w' || c=='b' || c=='x') exitLan();
     if(lanActive() && (c=='g' || c=='t' || c=='u' || c=='y' || c=='p' || c=='n')) continue;
-    if(c=='g') {if(detail) closeTracking();diagnostics=true;listView=false;}
-    if(c=='x') {if(detail) closeTracking();diagnostics=false;listView=false;}
+    if(c=='g') {if(detail) closeTracking();diagnostics=true;diagnosticFromTools=false;toolsMenu=false;listView=false;}
+    if(c=='x') {if(detail) closeTracking();diagnostics=false;toolsMenu=false;listView=false;}
     if(c=='t' || c=='u' || c=='y') {
       int best=-1;
       for(int i=0;i<state.count;++i) if(now-state.contacts[i].lastSeen<uint32_t(c=='y'?150000:10000) && (c=='y'?state.contacts[i].radio==2 && state.contacts[i].networkEpoch==state.network.epoch:c=='u'?state.contacts[i].radio==1:state.contacts[i].radio==0))
@@ -1128,7 +1175,8 @@ void loop() {
       touchY=orientCoordinate(lround(cal.ay*point.x+cal.by*point.y+cal.cy),SCREEN_HEIGHT);
     }
   }
-  bool logoZone=!calibrating && !lanActive() && !snapshotViewActive() && !radarDetailsActive() && touchY>=0 && touchY<33 && touchX>=7 && touchX<=135;
+  bool logoZone=!calibrating && !lanActive() && !toolsMenu && !portScanVisible() && !snapshotViewActive() &&
+    !radarDetailsActive() && touchY>=0 && touchY<33 && touchX>=7 && touchX<=135;
   TapEvent tap=logoTap.update(pressed && point.z>300,logoZone,now);
   if(tap==TapEvent::TAPPED) {cycleOperatingMode(now);touchHeld=true;lastTouch=now;}
   if(tap==TapEvent::CANCELLED) {demo.activity(now);touchHeld=true;lastTouch=now;}
@@ -1155,7 +1203,8 @@ void loop() {
   }
   // Let association and an in-progress LAN pass finish before automatic demos
   // select another radio/target. Physical touch still takes control immediately.
-  updateDemo(now,pressed || logoTap.active || state.network.busy || lanActive() || snapshotViewActive() || radarDetailsActive());
+  updateDemo(now,pressed || logoTap.active || state.network.busy || lanActive() || portScanVisible() ||
+    snapshotViewActive() || radarDetailsActive());
   if(now-activityAt>=250) {
     memmove(activity,activity+1,31*sizeof(uint16_t));
     activity[31]=std::min(uint32_t(65535),state.rateWifi+state.rateBle);activityAt=now;
@@ -1177,6 +1226,9 @@ void loop() {
     Serial.printf("RF W=%d clients=%d B=%d N=%d wifi_frames=%u ble_adv=%u newW=%u newB=%u rx=%u/s ch=%d listener=%d drop=%u errors=%u heap=%u largest=%u fps=%u\n",
       w,clients,b,n,state.wifiPackets,state.blePackets,state.newWifi,state.newBle,state.rateWifi+state.rateBle,state.channel,state.listener,state.dropped,state.errors,ESP.getFreeHeap(),ESP.getMaxAllocHeap(),frameRate);
     Serial.printf("NET phase=%d connected=%d hosts=%d progress=%d/%d probes=%u replies=%u failures=%u manual=%d ap_count=%d paused=%d error=%d\n",state.network.phase,state.network.connected,state.network.hosts,state.network.tested,state.network.total,state.network.probes,state.network.replies,state.network.failures,state.network.manual,state.network.apCount,state.network.scanPaused,state.network.error);
+    const auto &ports=state.network.portScan;
+    if(ports.id) Serial.printf("PORT phase=%u tested=%u/%u open=%u detail_limit=%u\n",
+      unsigned(ports.phase),ports.tested,ports.total,ports.open,ports.detailLimit);
     SdStatus sd=sdStorageStatus();
     Serial.printf("SD phase=%u networks=%lu hosts=%lu logins=%u dropped=%lu errors=%lu saved_scan=%u cameras=%u images=%lu\n",
       unsigned(sd.phase),static_cast<unsigned long>(sd.networks),static_cast<unsigned long>(sd.hosts),unsigned(sd.logins),

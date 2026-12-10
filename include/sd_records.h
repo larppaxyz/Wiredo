@@ -22,3 +22,7 @@ struct SavedCamera {
   uint32_t cameraIp=0;
 };
 bool parseSavedCamera(const char *row,SavedCamera &profile);
+
+constexpr size_t SD_PORT_NAME_SIZE=51,SD_PORT_LABEL_SIZE=19;
+void formatPortLogName(char (&name)[SD_PORT_NAME_SIZE],bool inventory,const char *label,uint32_t ip,
+                       uint64_t uptime,uint32_t boot,uint32_t scan,uint8_t collision=0);

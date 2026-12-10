@@ -2,7 +2,11 @@
 #include <stdint.h>
 
 enum class DemoMode { MANUAL, AUTO, ACTOR };
-enum class DemoAction { NONE, AUTO_HUNT, RADAR, DIAG, LIST, TARGET, ZERO, HUNT, BACK, CYCLE };
+enum class DemoAction { NONE, AUTO_HUNT, RADAR, TOOLS, DIAG, LIST, TARGET, ZERO, HUNT, BACK, CYCLE };
+
+static constexpr DemoAction ACTOR_PLAN[]={DemoAction::TOOLS,DemoAction::DIAG,DemoAction::TOOLS,
+  DemoAction::RADAR,DemoAction::LIST,DemoAction::TARGET,DemoAction::ZERO,DemoAction::HUNT,
+  DemoAction::BACK,DemoAction::CYCLE,DemoAction::RADAR};
 
 struct DemoDirector {
   DemoMode mode=DemoMode::MANUAL;
@@ -24,11 +28,7 @@ struct DemoDirector {
     else stop(now);
     return mode;
   }
-  DemoAction next() const {
-    static const DemoAction plan[]={DemoAction::DIAG,DemoAction::RADAR,DemoAction::LIST,DemoAction::TARGET,
-      DemoAction::ZERO,DemoAction::HUNT,DemoAction::BACK,DemoAction::CYCLE,DemoAction::RADAR};
-    return plan[phase%9];
-  }
+  DemoAction next() const {return ACTOR_PLAN[phase];}
   void noTarget(uint32_t now) {autoHunting=false;due=now+random(5000,9000);}
   DemoAction tick(uint32_t now,bool blocked=false) {
     if(blocked) return DemoAction::NONE;
@@ -39,7 +39,7 @@ struct DemoDirector {
       due=now+(autoHunting?random(10000,18000):random(20000,40000));
       return autoHunting?DemoAction::AUTO_HUNT:DemoAction::RADAR;
     }
-    DemoAction action=next();phase=(phase+1)%9;
+    DemoAction action=next();phase=(phase+1)%(sizeof(ACTOR_PLAN)/sizeof(ACTOR_PLAN[0]));
     uint32_t dwell=action==DemoAction::HUNT?random(10000,14000):random(4000,7000);
     due=now+dwell;return action;
   }

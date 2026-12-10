@@ -113,6 +113,14 @@ void hostScanComplete(const uint8_t *bssid,uint32_t scan) {
   }
   working.count=keep;
 }
+bool discoveredPortTarget(const portScan::Target &target) {
+  for(int i=0;i<working.count;++i) {
+    const Contact &contact=working.contacts[i];
+    if(contact.radio==2 && contact.ip==target.ip &&
+      portScan::onSession(target,contact.networkEpoch,contact.lanBssid)) return true;
+  }
+  return false;
+}
 void hostNameReceive(uint32_t ip,uint32_t epoch,const char *name) {
   // Runs on this worker. A name updates an existing contact without creating
   // an observation or extending the visibility of a silent host.
@@ -187,11 +195,12 @@ void task(void *) {
       hopped=now;
     }
     if(net.connected) working.channel=net.channel;
-    int wanted=net.manual?3:pauseRequested.load()?-1:net.busy || m==LISTEN_NET?3:
+    const bool portLink=net.portScan.phase==portScan::Phase::Running || (net.connected && networkPortScanHoldingLink());
+    int wanted=net.manual || portLink?3:pauseRequested.load()?-1:net.busy || m==LISTEN_NET?3:
       m==LISTEN_WIFI?0:m==LISTEN_BLE?1:(listener==0 || listener==1)?listener:0;
-    if(!net.manual && !pauseRequested.load() && !net.busy && m==LISTEN_ALL &&
+    if(!net.manual && !portLink && !pauseRequested.load() && !net.busy && m==LISTEN_ALL &&
       (listener==0 || listener==1) && now-switched>=ALL_LISTEN_WINDOW_MS) wanted=1-listener;
-    if(!net.manual && prevMode!=m && m==LISTEN_ALL && !pauseRequested.load() && !net.busy) wanted=0;
+    if(!net.manual && !portLink && prevMode!=m && m==LISTEN_ALL && !pauseRequested.load() && !net.busy) wanted=0;
     prevMode=m;
     if(wanted!=listener) {
       if(promiscuous) {esp_wifi_set_promiscuous(false);promiscuous=false;}
@@ -200,7 +209,7 @@ void task(void *) {
       if(listener==0 && !net.connected && esp_wifi_set_channel(working.channel,WIFI_SECOND_CHAN_NONE)!=ESP_OK) ++working.errors;
       if(listener==1 && !ble->start(0,scanComplete,false)) ++working.errors;
     }
-    bool wantPromiscuous=listener==0 || (listener==3 && net.connected && !net.manual);
+    bool wantPromiscuous=listener==0 || (listener==3 && net.connected && !net.manual && !portLink);
     if(wantPromiscuous!=promiscuous) {
       if(esp_wifi_set_promiscuous(wantPromiscuous)!=ESP_OK) ++working.errors;
       else promiscuous=wantPromiscuous;
@@ -241,7 +250,7 @@ bool radioBegin() {
   wifi_promiscuous_filter_t ctrl{}; ctrl.filter_mask=WIFI_PROMIS_CTRL_FILTER_MASK_ALL;
   if(esp_wifi_set_promiscuous_filter(&filter)!=ESP_OK || esp_wifi_set_promiscuous_ctrl_filter(&ctrl)!=ESP_OK ||
      esp_wifi_set_promiscuous_rx_cb(wifiReceive)!=ESP_OK) {Serial.println("RF could not configure packet listener");return false;}
-  if(!networkBegin(hostReceive,hostNameReceive,hostScanComplete)) {Serial.println("RF could not start LAN worker");return false;}
+  if(!networkBegin(hostReceive,hostNameReceive,hostScanComplete,discoveredPortTarget)) {Serial.println("RF could not start LAN worker");return false;}
   NimBLEDevice::init(""); ble=NimBLEDevice::getScan();
   ble->setActiveScan(false); ble->setInterval(70); ble->setWindow(60);
   ble->setAdvertisedDeviceCallbacks(&bleCallbacks,true); ble->setMaxResults(0);

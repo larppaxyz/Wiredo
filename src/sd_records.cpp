@@ -130,3 +130,25 @@ bool parseSavedCamera(const char *row,SavedCamera &profile) {
   erasePasskey(result.url.path,sizeof(result.url.path));
   return valid;
 }
+
+void formatPortLogName(char (&name)[SD_PORT_NAME_SIZE],bool inventory,const char *label,uint32_t ip,
+                       uint64_t uptime,uint32_t boot,uint32_t scan,uint8_t collision) {
+  char slug[SD_PORT_LABEL_SIZE]={};
+  size_t used=0;
+  char separator=0;
+  for(const char *p=label;p && *p && used<sizeof(slug)-1;++p) {
+    const char c=*p;
+    const bool alphanumeric=(c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9');
+    if(!alphanumeric) {if(used) separator=c=='.'?'.':'-';continue;}
+    if(separator && used<sizeof(slug)-2) slug[used++]=separator;
+    separator=0;
+    slug[used++]=c;
+  }
+  if(!used && ip) snprintf(slug,sizeof(slug),"%u.%u.%u.%u",unsigned(ip>>24),unsigned(ip>>16&255),
+    unsigned(ip>>8&255),unsigned(ip&255));
+  else if(!used) snprintf(slug,sizeof(slug),"%llu",static_cast<unsigned long long>(uptime%1000000000000000000ull));
+  char extra[5]={};
+  if(collision) snprintf(extra,sizeof(extra),"-%u",unsigned(collision));
+  snprintf(name,sizeof(name),"%s-%s-%08lX-%08lX%s.csv",inventory?"lan":"ports",slug,
+    static_cast<unsigned long>(boot),static_cast<unsigned long>(scan),extra);
+}

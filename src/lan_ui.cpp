@@ -1,4 +1,5 @@
 #include "lan_ui.h"
+#include "port_scan_ui.h"
 #include "camera_preview.h"
 #include "mac_vendor.h"
 #include "sd_storage.h"
@@ -60,6 +61,7 @@ constexpr Area CAM_REFRESH{10,207,92,29},CAM_URL{109,207,93,29},
 constexpr Area CAM_PRESETS{238,37,72,21};
 constexpr Area PREVIOUS_HOST{10,179,39,24},NEXT_HOST{54,179,39,24},
   SCAN{10,207,58,29},RESCAN{73,207,69,29},VIEW{147,207,59,29},DISCONNECT{211,207,99,29};
+constexpr Area INVENTORY{211,54,99,19};
 constexpr int GATEWAY_X=160,GATEWAY_Y=132;
 
 void wipeEntry() {
@@ -284,6 +286,7 @@ void paintLAN(const RadioSnapshot &state,uint32_t now) {
   text(displaySSID(net.ssid,194),12,40,2,ICE);
   text(net.scanPaused?"PAUSED":net.phase==NET_SCAN?"SCANNING":"CONNECTED",244,45,1,net.scanPaused?AMBER:GREEN);
   text(ipText(net.ip)+"/"+String(net.prefix)+(net.limited?" /24 WINDOW":""),12,59,1,MUTED);
+  INVENTORY.draw("SCAN ALL",false,CYAN);
   Hosts hosts=hostsOnLAN(state,now);
   int pageSize=listView?LIST_ROWS:MAP_NODES;
   drawnPages=pages(hosts.count,pageSize);
@@ -492,10 +495,10 @@ bool lanActive() {return screen!=Screen::OFF;}
 bool lanPrivateScreen() {return screen==Screen::KEY || cameraScreen();}
 bool lanNeedsPaint() {return screen!=Screen::CAMERA_PREVIEW || !framePainted;}
 bool lanShowingHosts() {return screen==Screen::LAN;}
-void lanEnter() {
+void lanEnter(const uint8_t *bssid) {
   wipeEntry();listView=false;unsupported=false;apPage=hostPage=0;drawnEpoch=0;
   screen=Screen::PICKER;
-  request=networkPickAP();
+  request=networkPickAP(bssid);
 }
 void lanExit() {
   closeCameras();wipeEntry();networkLeave();screen=Screen::OFF;
@@ -568,6 +571,7 @@ const Contact *lanTap(const RadioSnapshot &state,int x,int y,uint32_t now) {
       else if(failed(net) && RETRY.contains(x,y)) {wipeEntry();screen=Screen::KEY;}
       break;
     case Screen::LAN: {
+      if(INVENTORY.contains(x,y) && net.connected) {portScanOpenInventory(state);break;}
       if(BACK.contains(x,y) && net.connected) {
         cameraEpoch=net.epoch;cameraOperation=cameraDiscover(cameraEpoch);
         cameraPage=paintedCameraCount=0;screen=Screen::CAMERAS;break;

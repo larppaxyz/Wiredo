@@ -22,12 +22,13 @@ NetworkState status;
 HostCallback foundHost;
 HostScanCallback completedHostScan;
 HostNameCallback foundName;
+PortScanTargetCallback discoveredPortTarget;
 std::atomic<bool> enabled{true},rescan{false};
 std::atomic<bool> scanPaused{false},commandPending{false};
 struct PingTarget {uint32_t ip,epoch;bool immediate;};
 PingTarget target{};
 std::atomic<uint8_t> disconnectReason{0};
-std::atomic<uint32_t> ipEvents{0};
+std::atomic<uint32_t> ipEvents{0},disconnectEvents{0};
 enum class CommandKind { PICK,JOIN,CANCEL,LEAVE };
 struct Command {
   CommandKind kind=CommandKind::PICK;
@@ -38,6 +39,26 @@ struct Command {
 };
 Command command;
 SemaphoreHandle_t commandLock;
+portScan::Scanner portScanner;
+struct PortScanCommand {
+  portScan::Target target;
+  uint32_t start=0,stop=0,pageFor=0,page=0;
+  portScan::Mode mode=portScan::Mode::Quick;
+  bool discard=false;
+  char label[SD_PORT_LABEL_SIZE]={};
+};
+PortScanCommand scanCommand;
+std::atomic<bool> portScanPending{false};
+std::atomic<bool> portScanHold{false};
+uint32_t portScanIssued=0,portScanPage=0,portScanLinkEvent=0;
+struct PortRun {
+  uint32_t id=0,tested=0;
+  portScan::Target network;
+  portScan::Mode mode=portScan::Mode::Quick;
+  bool archive=false;
+};
+PortRun portRun;
+std::unique_ptr<uint32_t[]> inventoryHosts;
 uint32_t issued=0,ipBeforeJoin=0,dhcpAt=0;
 uint32_t nextAttempt=0,joinAt=0,probeAt=0,scanAt=0,arpAt=0,nextPass=0,lastTarget=0;
 uint32_t cursor=0,epochCounter=0;
@@ -111,6 +132,8 @@ bool collectArp(bool clear=false) {
 }
 void closeSocket() {if(socketFd>=0) {lwip_close(socketFd);socketFd=-1;}for(auto &p:pending) p.active=false;}
 void disconnect(uint32_t now) {
+  portScanner.stop(portScanner.status().id,portScan::Phase::LinkLost);
+  status.portScan=portScanner.status();
   arpActivePass.store(0);
   if(status.phase==NET_SEARCH || status.phase==NET_PICKING) {
     esp_wifi_scan_stop();WiFi.scanDelete();
@@ -220,8 +243,11 @@ void failManual(uint32_t now,NetError error) {
 }
 void wifiEvent(WiFiEvent_t event,WiFiEventInfo_t info) {
   if(event==ARDUINO_EVENT_WIFI_STA_GOT_IP) ++ipEvents;
-  if(event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED && info.wifi_sta_disconnected.reason!=WIFI_REASON_ASSOC_LEAVE)
-    disconnectReason.store(info.wifi_sta_disconnected.reason);
+  if(event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    ++disconnectEvents;
+    if(info.wifi_sta_disconnected.reason!=WIFI_REASON_ASSOC_LEAVE)
+      disconnectReason.store(info.wifi_sta_disconnected.reason);
+  }
 }
 NetError joinError(uint8_t reason) {
   switch(reason) {
@@ -454,10 +480,140 @@ void chooseBackgroundAP(int count,uint32_t now) {
   }
   erasePasskey(preferred.passkey,sizeof(preferred.passkey));
 }
+
+PortLogRow portLogRow(PortLogEvent event,const portScan::Target &target) {
+  PortLogRow row;
+  row.id=portRun.id;row.mode=portRun.mode;row.target=target;row.event=event;
+  return row;
 }
-bool networkBegin(HostCallback callback,HostNameCallback nameCallback,HostScanCallback scanCallback) {
+
+void reportPortFinding(const portScan::Target &target,uint16_t port,portScan::Service service) {
+  if(portRun.mode==portScan::Mode::Inventory) {
+    auto &inventory=status.portInventory;
+    ++inventory.open;
+    if(inventory.count<portScan::ROWS) ++inventory.count;
+    for(int i=inventory.count-1;i>0;--i) inventory.recent[i]=inventory.recent[i-1];
+    inventory.recent[0].ip=target.ip;
+    inventory.recent[0].match.port=port;inventory.recent[0].match.service=service;
+  }
+  if(!portRun.archive) return;
+  auto row=portLogRow(PortLogEvent::Finding,target);
+  row.match.port=port;row.match.service=service;
+  sdAppendPortLog(row);
+}
+
+void startInventoryHost(uint32_t now) {
+  auto &inventory=status.portInventory;
+  portScan::Target target=portRun.network;
+  target.ip=inventoryHosts[inventory.finished];inventory.currentIp=target.ip;
+  portScanner.start(portRun.id,target,status.ip,false,now,reportPortFinding);
+}
+
+void finishPortHost(uint32_t now,bool continueInventory) {
+  using portScan::Phase;
+  const auto &scan=portScanner.status();
+  const auto phase=scan.phase;
+  const auto &target=portScanner.target();
+  if(portRun.archive) {
+    auto row=portLogRow(PortLogEvent::HostEnd,target);
+    row.phase=phase;row.tested=scan.tested;row.total=scan.total;row.open=scan.open;
+    sdAppendPortLog(row);
+  }
+  portRun.tested+=scan.tested;
+  const bool batch=portRun.mode==portScan::Mode::Inventory;
+  auto &inventory=status.portInventory;
+  if(batch && phase==Phase::Complete) {
+    ++inventory.finished;
+    if(continueInventory && inventory.finished<inventory.total) {startInventoryHost(now);return;}
+  }
+  if(batch) {inventory.phase=phase;inventory.currentIp=0;inventoryHosts.reset();}
+  if(portRun.archive) {
+    auto row=portLogRow(PortLogEvent::End,portRun.network);
+    row.phase=phase;row.tested=portRun.tested;
+    row.total=batch?inventory.total*portScan::PortOrder().total():scan.total;
+    row.open=batch?inventory.open:scan.open;
+    sdAppendPortLog(row);
+  }
+  portRun={};
+}
+
+bool tickPortScanner(uint32_t now) {
+  using portScan::Phase;
+  using portScan::Mode;
+  if(!portScanPending.load() && !portRun.id) return false;
+  PortScanCommand pending;
+  if(portScanPending.load()) {
+    xSemaphoreTake(commandLock,portMAX_DELAY);
+    pending=scanCommand;
+    scanCommand={};
+    portScanPending.store(false);
+    xSemaphoreGive(commandLock);
+  }
+
+  const uint32_t linkEvent=disconnectEvents.load();
+  wifi_ap_record_t ap{};
+  bool linked=status.connected && WiFi.status()==WL_CONNECTED && canonical(WiFi.localIP())==status.ip &&
+    canonical(WiFi.subnetMask())==status.mask && esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
+    !memcmp(ap.bssid,status.bssid,sizeof(status.bssid));
+  if(pending.start) {
+    if(portRun.id) {portScanner.stop(portRun.id,Phase::Stopped);finishPortHost(now,false);}
+    portScanPage=0;
+    portScanLinkEvent=linkEvent;
+    bool batch=pending.mode==Mode::Inventory;
+    auto session=pending.target;
+    if(batch) session.ip=status.ip;
+    const bool sameLan=linked && portScan::onSession(session,status.epoch,status.bssid);
+    if(batch) {
+      auto &inventory=status.portInventory;
+      inventory={};inventory.id=pending.start;inventory.phase=Phase::Unavailable;
+      if(sameLan && status.phase==NET_ONLINE && knownCount) {
+        inventoryHosts.reset(new(std::nothrow) uint32_t[knownCount]);
+        if(inventoryHosts) {
+          for(int i=0;i<knownCount;++i) if(localIP(known[i].ip)) inventoryHosts[inventory.total++]=known[i].ip;
+          std::sort(inventoryHosts.get(),inventoryHosts.get()+inventory.total);
+          if(inventory.total) inventory.phase=Phase::Running;
+          else inventoryHosts.reset();
+        } else inventory.phase=Phase::ResourceError;
+      }
+    }
+    const bool valid=batch?status.portInventory.phase==Phase::Running:
+      sameLan && localIP(pending.target.ip) && discoveredPortTarget(pending.target);
+    if(valid) {
+      portRun.id=pending.start;portRun.network=pending.target;portRun.mode=pending.mode;
+      auto row=portLogRow(PortLogEvent::Begin,pending.target);
+      memcpy(row.label,pending.label,sizeof(row.label));
+      portRun.archive=sdBeginPortLog(row);
+      if(batch) startInventoryHost(now);
+      else portScanner.start(pending.start,pending.target,status.ip,pending.mode==Mode::Full,now,reportPortFinding);
+    } else if(!batch) {
+      portScanner.start(pending.start,pending.target,status.ip,pending.mode==Mode::Full,now);
+      portScanner.stop(pending.start,Phase::Unavailable);
+    }
+  }
+  if(pending.stop) {
+    portScanner.stop(pending.stop,Phase::Stopped);
+  }
+  if(pending.pageFor && pending.pageFor==portScanner.status().id) portScanPage=pending.page;
+  if(portRun.id) {
+    const bool sessionAlive=linked && portScanLinkEvent==disconnectEvents.load();
+    if(!sessionAlive) portScanner.stop(portRun.id,Phase::LinkLost);
+    if(sdPortLogStatus(portRun.id)!=PortLogStatus::Writing || sdPortLogHasRoom()) {
+      portScanner.tick(now,status.epoch,ap.bssid);
+    }
+    if(portScanner.status().phase!=Phase::Running) finishPortHost(now,sessionAlive);
+  }
+  if(pending.stop && pending.discard) portScanner.clear(pending.stop);
+  const auto &latest=portScanner.status();
+  if(latest.id!=status.portScan.id || latest.tested!=status.portScan.tested || latest.open!=status.portScan.open ||
+    pending.pageFor) portScanner.showPage(portScanPage);
+  status.portScan=latest;
+  return portRun.id!=0;
+}
+}
+bool networkBegin(HostCallback callback,HostNameCallback nameCallback,HostScanCallback scanCallback,
+                  PortScanTargetCallback portScanTargetCallback) {
   foundHost=callback;foundName=nameCallback;arpResults=xQueueCreate(32,sizeof(ArpResult));
-  completedHostScan=scanCallback;
+  completedHostScan=scanCallback;discoveredPortTarget=portScanTargetCallback;
   commandLock=xSemaphoreCreateMutex();
   if(!arpResults || !commandLock || !cameraBegin() || esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK) return false;
   WiFi.onEvent(wifiEvent);
@@ -465,7 +621,8 @@ bool networkBegin(HostCallback callback,HostNameCallback nameCallback,HostScanCa
   return true;
 }
 bool networkNeedsRadio(uint32_t now,bool allowed,bool immediate) {
-  if(status.manual || commandPending.load()) return true;
+  if(status.manual || commandPending.load() || portScanPending.load() ||
+    status.portScan.phase==portScan::Phase::Running || (status.connected && networkPortScanHoldingLink())) return true;
   if(!enabled.load() || !allowed || !sdStorageStatus().logins) return status.connected || status.busy;
   return status.busy || (!status.connected && (rescan.load() || immediate || int32_t(now-nextAttempt)>=0)) ||
     (status.connected && (rescan.load() || int32_t(now-nextPass)>=0));
@@ -474,6 +631,8 @@ void networkTick(uint32_t now,bool allowed,bool immediate,bool held,bool reserve
   status.enabled=enabled.load();
   if(!reserved && commandPending.load()) return;
   if(reserved && processCommand(now)) return;
+  if(tickPortScanner(now)) return;
+  const bool keepPortLink=status.connected && networkPortScanHoldingLink();
   if(status.savedAutomatic && sdSnapshotReviewing()) {
     disconnect(now);status.phase=NET_WAIT;return;
   }
@@ -490,7 +649,7 @@ void networkTick(uint32_t now,bool allowed,bool immediate,bool held,bool reserve
   }
   // HOLD stops application probes/receives while preserving a usable DHCP link.
   if(!status.manual && held && status.enabled && status.connected) return;
-  if(!status.manual && (!status.enabled || !allowed)) {
+  if(!status.manual && (!status.enabled || (!allowed && !keepPortLink))) {
     if(status.connected || status.busy) disconnect(now);
     status.phase=status.enabled?NET_WAIT:NET_DISABLED;return;
   }
@@ -535,7 +694,7 @@ void networkTick(uint32_t now,bool allowed,bool immediate,bool held,bool reserve
     }
   }
   if(status.manual || status.savedAutomatic) hostNamesTick(now,status.epoch,foundName);
-  if(status.savedAutomatic && status.phase==NET_ONLINE && (!immediate || cameraJob!=CAMERA_JOB_IDLE)) {
+  if(status.savedAutomatic && status.phase==NET_ONLINE && !keepPortLink && (!immediate || cameraJob!=CAMERA_JOB_IDLE)) {
     if(runSavedCameras(now)) return;
     disconnect(now);status.phase=NET_WAIT;return;
   }
@@ -589,3 +748,42 @@ uint32_t networkJoinAP(const AccessPoint &ap,const char *passkey,bool scanLan) {
 uint32_t networkCancelJoin() {return postCommand(CommandKind::CANCEL);}
 uint32_t networkLeave() {return postCommand(CommandKind::LEAVE);}
 void networkPauseScan(bool pause) {scanPaused.store(pause);}
+
+static uint32_t startPortRun(const portScan::Target &target,portScan::Mode mode,const char *label) {
+  if(!commandLock) return 0;
+  xSemaphoreTake(commandLock,portMAX_DELAY);
+  if(++portScanIssued==0) ++portScanIssued;
+  const uint32_t id=portScanIssued;
+  scanCommand.target=target;scanCommand.mode=mode;scanCommand.start=id;
+  snprintf(scanCommand.label,sizeof(scanCommand.label),"%s",label?label:"");
+  portScanPending.store(true);
+  xSemaphoreGive(commandLock);
+  return id;
+}
+
+uint32_t networkStartPortScan(const portScan::Target &target,bool full,const char *label) {
+  return startPortRun(target,full?portScan::Mode::Full:portScan::Mode::Quick,label);
+}
+
+uint32_t networkStartPortInventory(const portScan::Target &lan,const char *label) {
+  return startPortRun(lan,portScan::Mode::Inventory,label);
+}
+
+void networkStopPortScan(uint32_t id,bool discard) {
+  if(!id || !commandLock) return;
+  xSemaphoreTake(commandLock,portMAX_DELAY);
+  scanCommand.stop=id;scanCommand.discard=discard;
+  portScanPending.store(true);
+  xSemaphoreGive(commandLock);
+}
+
+void networkPortScanPage(uint32_t id,uint32_t page) {
+  if(!id || !commandLock) return;
+  xSemaphoreTake(commandLock,portMAX_DELAY);
+  scanCommand.pageFor=id;scanCommand.page=page;
+  portScanPending.store(true);
+  xSemaphoreGive(commandLock);
+}
+
+void networkHoldPortScanLink(bool hold) {portScanHold.store(hold);}
+bool networkPortScanHoldingLink() {return portScanHold.load();}

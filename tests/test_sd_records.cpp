@@ -52,4 +52,18 @@ int main() {
   assert(!parseSavedCamera("02:12:34:56:78:9a,=formula,http://192.168.1.5/user.jpg",profile));
   assert(!parseSavedCamera("02:12:34:56:78:9a,garage,http://192.168.1.5",profile));
   assert(!parseSavedCamera("02:12:34:56:78:9a,garage,rtsp://192.168.1.5/stream",profile));
+
+  char filename[SD_PORT_NAME_SIZE],anotherName[SD_PORT_NAME_SIZE];
+  formatPortLogName(filename,false,"router.local",0xC0A80001,321,0xABC123,7);
+  assert(!strcmp(filename,"ports-router.local-00ABC123-00000007.csv"));
+  formatPortLogName(anotherName,false,"router.local",0xC0A80001,321,0xABC123,8);
+  assert(strcmp(filename,anotherName));
+  formatPortLogName(filename,false,"../foo / bar:* ",0,321,1,2);
+  assert(!strcmp(filename,"ports-foo-bar-00000001-00000002.csv"));
+  formatPortLogName(filename,false,"",0xC0A80001,321,1,2);
+  assert(!strcmp(filename,"ports-192.168.0.1-00000001-00000002.csv"));
+  formatPortLogName(filename,true,nullptr,0,1234567,1,2);
+  assert(!strcmp(filename,"lan-1234567-00000001-00000002.csv"));
+  formatPortLogName(filename,true,"study wi-fi",0,321,1,2,3);
+  assert(!strcmp(filename,"lan-study-wi-fi-00000001-00000002-3.csv"));
 }

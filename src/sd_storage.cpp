@@ -22,6 +22,7 @@ constexpr const char *CAMERA_FILE="/sd/camera-checks.csv",*FOUND_FILE="/sd/camer
 constexpr const char *CAMERA_HEADER="bssid,label,snapshot_url\n";
 constexpr const char *FOUND_HEADER="boot_id,uptime_ms,bssid,ip,onvif,ssdp,rtsp_service,configured\n";
 constexpr const char *CHECK_HEADER="boot_id,uptime_ms,bssid,label,ip,mode,result,http_status,bytes,file\n";
+constexpr const char *PORT_HEADER="boot_id,uptime_ms,scan_id,bssid,network_epoch,mode,event,host_ip,port,service,result,tested,total,open\n";
 enum RecordKind : uint8_t { WIFI_RECORD,HOST_RECORD,CAMERA_RECORD };
 struct Observation {
   uint64_t at;
@@ -34,7 +35,15 @@ struct Observation {
   };
 };
 QueueHandle_t events;
+QueueHandle_t portRows;
 SemaphoreHandle_t loginLock;
+struct PortLogReceipt {
+  uint32_t id=0;
+  PortLogStatus status=PortLogStatus::Unavailable;
+  char name[SD_PORT_NAME_SIZE]={};
+};
+PortLogReceipt portReceipts[4];
+struct PortLogFile {uint32_t id=0;char name[SD_PORT_NAME_SIZE]={};};
 std::atomic<bool> started{false};
 std::atomic<uint8_t> phase{SD_OFF},loginCount{0};
 std::atomic<uint32_t> networks{0},hosts{0},dropped{0},errors{0};
@@ -93,6 +102,73 @@ bool appendRow(const char *path,const char *header,const char *row,size_t length
   if(ok && (!end || length)) ok=fsync(file)==0;
   int result=close(file);
   return ok && result==0;
+}
+
+void setPortReceipt(uint32_t id,PortLogStatus status,bool replace=false,const char *name=nullptr) {
+  xSemaphoreTake(loginLock,portMAX_DELAY);
+  PortLogReceipt &receipt=portReceipts[id%4];
+  if(replace) receipt={};
+  if(replace || receipt.id==id) {
+    receipt.id=id;receipt.status=status;
+    if(name) snprintf(receipt.name,sizeof(receipt.name),"%s",name);
+  }
+  xSemaphoreGive(loginLock);
+}
+
+const char *portResult(portScan::Phase result) {
+  using portScan::Phase;
+  switch(result) {
+    case Phase::Complete:return "complete";
+    case Phase::Stopped:return "stopped";
+    case Phase::LinkLost:return "link_lost";
+    case Phase::Unavailable:return "unavailable";
+    case Phase::ResourceError:return "resource_error";
+    default:return "";
+  }
+}
+
+bool writePortLog(const PortLogRow &record,PortLogFile &current) {
+  const char *event=record.event==PortLogEvent::Begin?"start":record.event==PortLogEvent::Finding?"open":
+    record.event==PortLogEvent::HostEnd?"host_end":"end";
+  const char *mode=record.mode==portScan::Mode::Full?"full":record.mode==portScan::Mode::Inventory?"inventory":"quick";
+  const auto &target=record.target;
+  const uint8_t *b=target.bssid;
+  char ip[16]={},port[6]={},row[196];
+  if(target.ip) snprintf(ip,sizeof(ip),"%u.%u.%u.%u",unsigned(target.ip>>24),unsigned(target.ip>>16&255),
+    unsigned(target.ip>>8&255),unsigned(target.ip&255));
+  if(record.match.port) snprintf(port,sizeof(port),"%u",unsigned(record.match.port));
+  const uint64_t uptime=esp_timer_get_time()/1000;
+  int length=snprintf(row,sizeof(row),"%08lX,%llu,%lu,%02X:%02X:%02X:%02X:%02X:%02X,%lu,%s,%s,%s,%s,%s,%s,%lu,%lu,%lu\n",
+    static_cast<unsigned long>(bootId),static_cast<unsigned long long>(uptime),
+    static_cast<unsigned long>(record.id),b[0],b[1],b[2],b[3],b[4],b[5],static_cast<unsigned long>(target.epoch),
+    mode,event,ip,port,record.match.port?portScan::serviceName(record.match.service):"",portResult(record.phase),
+    static_cast<unsigned long>(record.tested),static_cast<unsigned long>(record.total),static_cast<unsigned long>(record.open));
+  if(length<=0 || size_t(length)>=sizeof(row)) return false;
+  char path[SD_PORT_NAME_SIZE+5];
+  int file=-1;
+  if(record.event==PortLogEvent::Begin) {
+    current={};
+    for(unsigned collision=0;collision<100;++collision) {
+      formatPortLogName(current.name,record.mode==portScan::Mode::Inventory,record.label,target.ip,uptime,
+                        bootId,record.id,collision);
+      snprintf(path,sizeof(path),"%s/%s",MOUNT,current.name);
+      file=open(path,O_WRONLY|O_CREAT|O_EXCL,0666);
+      if(file>=0 || errno!=EEXIST) break;
+    }
+  } else {
+    if(current.id!=record.id) return false;
+    snprintf(path,sizeof(path),"%s/%s",MOUNT,current.name);
+    file=open(path,O_WRONLY|O_APPEND);
+  }
+  if(file<0) return false;
+  const bool begin=record.event==PortLogEvent::Begin;
+  bool ok=(!begin || writeAll(file,PORT_HEADER,strlen(PORT_HEADER))) && writeAll(file,row,length) && fsync(file)==0;
+  if(close(file)!=0) ok=false;
+  if(ok && begin) {
+    current.id=record.id;
+    setPortReceipt(record.id,PortLogStatus::Writing,false,current.name);
+  }
+  return ok;
 }
 bool appendObservation(const Observation &record) {
   char row[224];
@@ -407,6 +483,7 @@ void takeLogin(SavedLogin &login,bool &hasLogin) {
 void retryCard() {
   phase.store(SD_RETRY);
   xSemaphoreTake(loginLock,portMAX_DELAY);
+  for(auto &receipt:portReceipts) if(receipt.status==PortLogStatus::Writing) receipt.status=PortLogStatus::Error;
   erasePasskey(saved,sizeof(saved));loginCount.store(0);
   erasePasskey(cameras,sizeof(cameras));cameraCount.store(0);
   recentCount=0;images.store(0);
@@ -428,6 +505,7 @@ void task(void *) {
   Observation record{};
   bool hasRecord=false,hasLogin=false;
   SavedLogin login{};
+  PortLogFile portFile;
   for(;;) {
     if(phase.load()!=SD_READY) {
       phase.store(SD_MOUNTING);
@@ -445,10 +523,20 @@ void task(void *) {
       if(!saveLogin(login)) {++errors;retryCard();continue;}
       erasePasskey(&login,sizeof(login));hasLogin=false;
     }
-    if(!hasRecord) hasRecord=xQueueReceive(events,&record,pdMS_TO_TICKS(200))==pdTRUE;
-    if(!hasRecord) continue;
-    if(appendObservation(record)) hasRecord=false;
-    else {++errors;retryCard();}
+    PortLogRow portRow;
+    const bool wrotePort=portRows && xQueueReceive(portRows,&portRow,0)==pdTRUE;
+    if(wrotePort && sdPortLogStatus(portRow.id)!=PortLogStatus::Error) {
+      if(!writePortLog(portRow,portFile)) {
+        setPortReceipt(portRow.id,PortLogStatus::Error);
+        ++errors;retryCard();continue;
+      }
+      if(portRow.event==PortLogEvent::End) setPortReceipt(portRow.id,PortLogStatus::Saved);
+    }
+    if(!hasRecord) hasRecord=xQueueReceive(events,&record,wrotePort?0:pdMS_TO_TICKS(200))==pdTRUE;
+    if(hasRecord) {
+      if(appendObservation(record)) hasRecord=false;
+      else {++errors;retryCard();}
+    }
     vTaskDelay(1);
   }
 }
@@ -457,6 +545,7 @@ void task(void *) {
 void sdStorageStart(bool supported) {
   if(!supported) return;
   events=xQueueCreate(48,sizeof(Observation));
+  portRows=xQueueCreate(24,sizeof(PortLogRow));
   loginLock=xSemaphoreCreateMutex();
   bootId=esp_random();
   if(events && loginLock && xTaskCreatePinnedToCore(task,"sd-card",5120,nullptr,1,nullptr,1)==pdPASS) {
@@ -464,8 +553,44 @@ void sdStorageStart(bool supported) {
     return;
   }
   if(events) {vQueueDelete(events);events=nullptr;}
+  if(portRows) {vQueueDelete(portRows);portRows=nullptr;}
   if(loginLock) {vSemaphoreDelete(loginLock);loginLock=nullptr;}
   ++errors;
+}
+
+bool sdBeginPortLog(const PortLogRow &row) {
+  if(!started.load() || !portRows || phase.load()!=SD_READY) return false;
+  setPortReceipt(row.id,PortLogStatus::Writing,true);
+  sdAppendPortLog(row);
+  return sdPortLogStatus(row.id)==PortLogStatus::Writing;
+}
+
+void sdAppendPortLog(const PortLogRow &row) {
+  if(sdPortLogStatus(row.id)!=PortLogStatus::Writing) return;
+  if(xQueueSend(portRows,&row,0)!=pdTRUE) {setPortReceipt(row.id,PortLogStatus::Error);++errors;}
+}
+
+bool sdPortLogHasRoom() {
+  // Leave room for six in-flight findings, a host summary and the end record on Stop.
+  return portRows && uxQueueSpacesAvailable(portRows)>=16;
+}
+
+PortLogStatus sdPortLogStatus(uint32_t id) {
+  if(!started.load() || !loginLock || !id) return PortLogStatus::Unavailable;
+  xSemaphoreTake(loginLock,portMAX_DELAY);
+  const auto &receipt=portReceipts[id%4];
+  PortLogStatus status=receipt.id==id?receipt.status:PortLogStatus::Unavailable;
+  xSemaphoreGive(loginLock);
+  return status;
+}
+
+void sdPortLogName(uint32_t id,char (&name)[SD_PORT_NAME_SIZE]) {
+  name[0]=0;
+  if(!started.load() || !loginLock || !id) return;
+  xSemaphoreTake(loginLock,portMAX_DELAY);
+  const auto &receipt=portReceipts[id%4];
+  if(receipt.id==id) memcpy(name,receipt.name,sizeof(receipt.name));
+  xSemaphoreGive(loginLock);
 }
 SdStatus sdStorageStatus() {
   SdStatus status;

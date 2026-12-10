@@ -16,9 +16,10 @@ int main() {
   assert(d.tick(d.due)==DemoAction::AUTO_HUNT);
   d.noTarget(d.due);assert(!d.autoHunting);
   assert(d.cycle(200000000)==DemoMode::ACTOR);
-  DemoAction plan[]={DemoAction::DIAG,DemoAction::RADAR,DemoAction::LIST,DemoAction::TARGET,DemoAction::ZERO,
+  DemoAction plan[]={DemoAction::TOOLS,DemoAction::DIAG,DemoAction::TOOLS,DemoAction::RADAR,DemoAction::LIST,DemoAction::TARGET,DemoAction::ZERO,
     DemoAction::HUNT,DemoAction::BACK,DemoAction::CYCLE,DemoAction::RADAR};
   for(auto action:plan) {assert(d.tick(d.due-1)==DemoAction::NONE);assert(d.tick(d.due)==action);}
+  assert(d.next()==DemoAction::TOOLS);
   assert(d.cycle(300000000)==DemoMode::MANUAL);
   assert(d.tick(400000000)==DemoAction::NONE);
   d.begin(0xFFFFF000u,1);assert(d.tick(uint32_t(0xFFFFF000u+60000))==DemoAction::NONE);

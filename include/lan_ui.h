@@ -5,7 +5,7 @@ bool lanActive();
 bool lanPrivateScreen();
 bool lanShowingHosts();
 bool lanNeedsPaint();
-void lanEnter();
+void lanEnter(const uint8_t *bssid=nullptr);
 void lanExit();
 void lanDiscardEntry();
 void lanUpdate(const NetworkState &network);

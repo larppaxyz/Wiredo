@@ -1,6 +1,7 @@
 #pragma once
 #include "sd_records.h"
 #include "camera.h"
+#include "port_scan.h"
 
 enum SdPhase : uint8_t { SD_OFF,SD_MOUNTING,SD_READY,SD_RETRY };
 struct SdStatus {
@@ -12,6 +13,23 @@ SdStatus sdStorageStatus();
 // Invoked by the radio worker. These never wait for the card.
 void sdObserveWifi(const uint8_t *bssid,const uint8_t *ssid,uint8_t length,uint8_t channel,int8_t rssi);
 void sdObserveHost(const uint8_t *bssid,uint32_t epoch,uint32_t ip,const uint8_t *mac);
+enum class PortLogEvent : uint8_t { Begin, Finding, HostEnd, End };
+enum class PortLogStatus : uint8_t { Unavailable, Writing, Saved, Error };
+struct PortLogRow {
+  uint32_t id=0;
+  portScan::Target target;
+  PortLogEvent event=PortLogEvent::Begin;
+  portScan::Mode mode=portScan::Mode::Quick;
+  portScan::Phase phase=portScan::Phase::Idle;
+  uint32_t tested=0,total=0,open=0;
+  portScan::Match match;
+  char label[SD_PORT_LABEL_SIZE]={};
+};
+bool sdBeginPortLog(const PortLogRow &row);
+void sdAppendPortLog(const PortLogRow &row);
+bool sdPortLogHasRoom();
+PortLogStatus sdPortLogStatus(uint32_t id);
+void sdPortLogName(uint32_t id,char (&name)[SD_PORT_NAME_SIZE]);
 bool sdLookupLogin(const uint8_t *bssid,char (&passkey)[WLAN_PASSKEY_MAX+1]);
 void sdRememberLogin(const uint8_t *bssid,const char *passkey);
 bool sdCameraProfile(const uint8_t *bssid,int index,SavedCamera &profile);

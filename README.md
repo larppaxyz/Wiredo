@@ -55,7 +55,7 @@ the E32R32P's 55.04 × 93.70 mm board outline.
 - **Tap a camera marker** to see its address, detection source and latest archived JPEG.
 - **CAM** in ALL mode counts the camera markers currently shown. The sweep takes
   7.2 seconds per turn with a 12-line fading trail.
-- **DIAG**: open cyberpunk system diagnostics with real counters and channel activity.
+- **TOOLS**: open **DIAG**, **PORT SCAN** for one LAN host, or **LAN INVENTORY** for the current WLAN.
 - **LOCK CH / UNLOCK CH** in DIAG: hold the current Wi-Fi channel or resume hopping.
 - **CLEAR**: forget the contact cache and discovery counts. Existing transmitters
   are treated as new when observed again.
@@ -101,7 +101,7 @@ Sliding off the logo cancels the tap; holding does not cause repeated cycles.
 interleaved with 20–40 seconds on radar. If no live target is available, it stays
 on radar and retries after 5–9 seconds without fabricating contacts.
 
-**Demo** shows the simulated operator cursor/tap ripples, visits diagnostics,
+**Demo** shows the simulated operator cursor/tap ripples, visits **TOOLS → DIAG**,
 returns to radar, opens lists and live targets, uses ZERO/HUNT, goes back and
 cycles radio filters. Dwell times and target selection vary; all radio data stays
 real. Automatic actions wait while logo input, calibration, association or LAN
@@ -225,6 +225,37 @@ IP, association name, last ARP/ping observation, ICMP latency, best latency and 
 traffic. Selected hosts are probed about once per second. Host association with
 an address is scoped to the current network session; a link/session change does
 not silently treat the same IP on a different network as the same device.
+
+### TCP port scan
+
+Open **TOOLS → PORT SCAN** on the radar and pick a discovered host, or tap
+**PORTS** in a host's LAN or radar details. For a cached host, **QUICK** or
+**FULL** reconnects to its access point using the saved WLAN login and waits for
+a fresh sighting before scanning. Use **WLAN LOGIN** if you need to enter the
+Wi-Fi key, then select the host from the LAN screen.
+
+- **QUICK** checks common TCP ports and ends there. **FULL** checks those ports
+  first, then covers the rest of **1–65,535**. Full scans can take many minutes,
+  especially when the host drops connection attempts.
+- Open ports appear during the scan. Use the arrows to browse results. **STOP**
+  keeps partial results visible. **BACK** ends the scan and closes the results.
+- Wiredo checks for HTTP, FTP, Telnet, SMB, TLS, SSH, SMTP, VNC, and RTSP,
+  including on custom ports. **OPEN** means a TCP connection succeeded.
+  A **Typical** label describes the port's usual assignment. On raw printer
+  ports 9100–9107, service detection listens for a banner without sending probes.
+- Enter the displayed `http://IP:port/` address in a browser to try a detected
+  HTTP endpoint. **TLS / HTTPS?** means the server responded to a TLS hello.
+  The `https://IP:port/` address is a candidate for a web interface.
+- A mounted SD card saves each scan to a unique CSV. Individual scans use a
+  hostname, MAC address, or IP in names such as `ports-router-7FC21EB8-00000001.csv`.
+  Inventory scans use the WLAN name. If an identifier is unavailable, the file
+  uses the board's uptime timestamp. The screen shows the filename after saving.
+
+**LAN INVENTORY** in Tools, or **SCAN ALL** in the LAN view, runs a Quick scan
+on each host discovered in the current WLAN discovery pass. It shows hosts
+checked, total open ports, and the five latest findings. **STOP** saves the
+findings already collected and records the scan as stopped. Use the individual
+host's **PORTS → FULL** for all TCP ports on that host.
 
 ### LAN host identity
 
@@ -406,6 +437,10 @@ ASAN_OPTIONS=detect_leaks=0 /tmp/wiredo-tracker-test
 # Explicit mode selection and logo taps:
 g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/test_demo.cpp -o /tmp/wiredo-demo-test
 ASAN_OPTIONS=detect_leaks=0 /tmp/wiredo-demo-test
+# Port ordering, service detection, socket cleanup and session changes:
+g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/test_port_scan.cpp src/port_scan.cpp src/port_scan_protocol.cpp \
+  -Wl,--wrap=socket,--wrap=fcntl,--wrap=bind,--wrap=connect,--wrap=select,--wrap=getsockopt,--wrap=send,--wrap=recv,--wrap=close -o /tmp/wiredo-port-test
+ASAN_OPTIONS=detect_leaks=0 /tmp/wiredo-port-test
 # Local subnet bounds and ICMP reply validation:
 g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/test_subnet.cpp -o /tmp/wiredo-subnet-test
 ASAN_OPTIONS=detect_leaks=0 /tmp/wiredo-subnet-test
